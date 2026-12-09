@@ -2,12 +2,88 @@
 // JSON builder implementations for all API endpoints
 
 #include "StatSQLTypes.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonWriter.h"
 #include "Serialization/JsonSerializer.h"
 
 int32 StatSQLSnapshot::PlayerScore(bool bIsFlagRun, float RecordedScore, int32 Kills, int32 KillAssists)
 {
 	return bIsFlagRun ? Kills + KillAssists : int32(RecordedScore);
+}
+
+bool StatSQLConfig::ReadIniUrl(const FString& IniText, const FString& Section, const FString& Key, FString& OutUrl)
+{
+	TArray<FString> Lines;
+	IniText.ParseIntoArrayLines(Lines, true);
+
+	bool bInSection = false;
+	bool bFound = false;
+	for (FString Line : Lines)
+	{
+		Line.Trim();
+		Line.TrimTrailing();
+		if (Line.IsEmpty() || Line[0] == TEXT(';'))
+		{
+			continue;
+		}
+		if (Line[0] == TEXT('[') && Line[Line.Len() - 1] == TEXT(']'))
+		{
+			bInSection = Line.Mid(1, Line.Len() - 2).Equals(Section, ESearchCase::IgnoreCase);
+			continue;
+		}
+
+		int32 EqualsIndex = INDEX_NONE;
+		if (!bInSection || !Line.FindChar(TEXT('='), EqualsIndex))
+		{
+			continue;
+		}
+		FString LineKey = Line.Left(EqualsIndex);
+		LineKey.TrimTrailing();
+		if (!LineKey.Equals(Key, ESearchCase::IgnoreCase))
+		{
+			continue;
+		}
+
+		FString Value = Line.Mid(EqualsIndex + 1);
+		Value.Trim();
+		if (Value.StartsWith(TEXT("\"")))
+		{
+			// Quoted: everything up to the closing quote
+			Value = Value.Mid(1);
+			int32 QuoteIndex = INDEX_NONE;
+			if (Value.FindChar(TEXT('"'), QuoteIndex))
+			{
+				Value = Value.Left(QuoteIndex);
+			}
+		}
+		else
+		{
+			// Unquoted: a URL holds no blanks, so the first one starts a trailing comment
+			for (int32 Index = 0; Index < Value.Len(); ++Index)
+			{
+				if (FChar::IsWhitespace(Value[Index]))
+				{
+					Value = Value.Left(Index);
+					break;
+				}
+			}
+		}
+		OutUrl = Value;
+		bFound = true;
+	}
+	return bFound;
+}
+
+FString StatSQLConfig::NormalizeBaseUrl(const FString& Url)
+{
+	FString Result = Url;
+	Result.Trim();
+	Result.TrimTrailing();
+	while (Result.EndsWith(TEXT("/")))
+	{
+		Result = Result.LeftChop(1);
+	}
+	return Result;
 }
 
 namespace StatSQLJson
@@ -489,7 +565,7 @@ TSharedRef<FJsonObject> BuildFlagRoutes(const FString& MatchId, const TMap<FStri
 	return Json;
 }
 
-FString BuildKillFeed(const TArray<FTimelineEvent>& Timeline)
+TSharedRef<FJsonObject> BuildKillFeedJson(const TArray<FTimelineEvent>& Timeline)
 {
 	TSharedRef<FJsonObject> Root = MakeShareable(new FJsonObject());
 	TArray<TSharedPtr<FJsonValue>> KillArray;
@@ -513,10 +589,15 @@ FString BuildKillFeed(const TArray<FTimelineEvent>& Timeline)
 	}
 
 	Root->SetArrayField(TEXT("kill_feed_utpugs"), KillArray);
-	return Serialize(Root);
+	return Root;
 }
 
-FString BuildDamageFeed(const TArray<FDamageLogEntry>& DamageLog)
+FString BuildKillFeed(const TArray<FTimelineEvent>& Timeline)
+{
+	return Serialize(BuildKillFeedJson(Timeline));
+}
+
+TSharedRef<FJsonObject> BuildDamageFeedJson(const TArray<FDamageLogEntry>& DamageLog)
 {
 	TSharedRef<FJsonObject> Root = MakeShareable(new FJsonObject());
 	TArray<TSharedPtr<FJsonValue>> DamageArray;
@@ -533,7 +614,529 @@ FString BuildDamageFeed(const TArray<FDamageLogEntry>& DamageLog)
 	}
 
 	Root->SetArrayField(TEXT("damage_feed_utpugs"), DamageArray);
-	return Serialize(Root);
+	return Root;
+}
+
+FString BuildDamageFeed(const TArray<FDamageLogEntry>& DamageLog)
+{
+	return Serialize(BuildDamageFeedJson(DamageLog));
+}
+
+bool IsFlagGameMode(const FString& GameMode)
+{
+	return GameMode.Contains(TEXT("CTF")) || GameMode.Contains(TEXT("FlagRun"));
+}
+
+bool HasKillEvents(const TArray<FTimelineEvent>& Timeline)
+{
+	for (const FTimelineEvent& Event : Timeline)
+	{
+		if (Event.EventType == TEXT("kill") || Event.EventType == TEXT("suicide"))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void AppendFlagCarryEvents(TArray<FTimelineEvent>& Timeline, const TMap<FString, FPlayerMatchData>& Players)
+{
+	for (const auto& Pair : Players)
+	{
+		const FPlayerMatchData& Data = Pair.Value;
+		for (const FFlagCarryInstance& Carry : Data.FlagStats.CarryInstances)
+		{
+			if (Carry.Route.Num() < 2) continue;
+
+			FTimelineEvent CarryEvent;
+			CarryEvent.EventType = TEXT("flag_carry");
+			CarryEvent.MatchSeconds = Carry.GrabTime;
+			CarryEvent.Period = Carry.Period;
+			CarryEvent.ActorID = Carry.CarrierID;
+			CarryEvent.Detail = Carry.Result;
+
+			// Store route, team, and carrier name as extra fields
+			CarryEvent.CarrierName = Carry.CarrierName;
+			CarryEvent.Team = Carry.Team;
+			CarryEvent.Result = Carry.Result;
+			CarryEvent.Route = Carry.Route;
+
+			Timeline.Add(CarryEvent);
+		}
+	}
+}
+
+FString MakeLocalMatchId(const FDateTime& EndedUtc, const FString& MapName, const FGuid& Guid)
+{
+	// Keep only characters that are safe in a file name and in a URL path
+	FString SafeMap;
+	for (int32 Index = 0; Index < MapName.Len() && SafeMap.Len() < 48; ++Index)
+	{
+		const TCHAR Char = MapName[Index];
+		const bool bSafe = (Char >= TEXT('a') && Char <= TEXT('z')) || (Char >= TEXT('A') && Char <= TEXT('Z'))
+			|| (Char >= TEXT('0') && Char <= TEXT('9')) || Char == TEXT('-') || Char == TEXT('_');
+		SafeMap.AppendChar(bSafe ? Char : TEXT('_'));
+	}
+	if (SafeMap.IsEmpty())
+	{
+		SafeMap = TEXT("map");
+	}
+
+	return FString::Printf(TEXT("%s_%s_%s"), *EndedUtc.ToString(TEXT("%Y%m%d-%H%M%S")), *SafeMap,
+		*Guid.ToString(EGuidFormats::Digits).Left(8).ToLower());
+}
+
+// One {"path", "body"} entry of the match file's request list
+static void AddMatchFileRequest(TArray<TSharedPtr<FJsonValue>>& Requests, const FString& Path, const TSharedRef<FJsonObject>& Body)
+{
+	TSharedRef<FJsonObject> Request = MakeShareable(new FJsonObject());
+	Request->SetStringField(TEXT("path"), Path);
+	Request->SetObjectField(TEXT("body"), Body);
+	Requests.Add(MakeShareable(new FJsonValueObject(Request)));
+}
+
+TSharedRef<FJsonObject> BuildMatchFile(const FString& MatchId, const FString& EndedUtc,
+	const FString& GameMode, const FString& MapName, const FString& ServerName,
+	const TMap<FString, FPlayerMatchData>& Players, const TArray<FTimelineEvent>& Timeline,
+	const TArray<FDamageLogEntry>& DamageLog, const TSharedRef<FJsonObject>& UpdateMatch)
+{
+	// KEEP IN STEP with the HTTP chain in MutStatSQL.cpp (PostInsertMatch ..
+	// PostUpdateMatch): one entry per request it would send, same order.
+	TArray<TSharedPtr<FJsonValue>> Requests;
+
+	AddMatchFileRequest(Requests, TEXT("/json_entry/"), BuildInsertMatch(GameMode, MapName, ServerName));
+
+	for (const auto& Pair : Players)
+	{
+		AddMatchFileRequest(Requests, TEXT("/json_entry/"), BuildInsertPlayer(Pair.Value.StatsID, Pair.Value.PlayerName));
+	}
+	for (const auto& Pair : Players)
+	{
+		AddMatchFileRequest(Requests, TEXT("/json_entry/"), BuildInsertMatchStats(MatchId, Pair.Value));
+	}
+	for (const auto& Pair : Players)
+	{
+		AddMatchFileRequest(Requests, TEXT("/json_entry/"), BuildInsertItem(MatchId, Pair.Value));
+	}
+	for (const auto& Pair : Players)
+	{
+		AddMatchFileRequest(Requests, TEXT("/weapon_entry/"), BuildInsertWeapon(MatchId, Pair.Value));
+	}
+	for (const auto& Pair : Players)
+	{
+		AddMatchFileRequest(Requests, TEXT("/weapon_entry/"), BuildInsertAccuracy(MatchId, Pair.Value));
+	}
+	for (const auto& Pair : Players)
+	{
+		AddMatchFileRequest(Requests, TEXT("/movement_entry/"), BuildInsertMovement(MatchId, Pair.Value));
+	}
+	if (IsFlagGameMode(GameMode))
+	{
+		for (const auto& Pair : Players)
+		{
+			AddMatchFileRequest(Requests, TEXT("/flag_entry/"), BuildInsertFlagStats(MatchId, Pair.Value));
+		}
+	}
+	if (HasKillEvents(Timeline))
+	{
+		AddMatchFileRequest(Requests, FString::Printf(TEXT("/kill_feed_utpugs/%s/"), *MatchId), BuildKillFeedJson(Timeline));
+	}
+	if (DamageLog.Num() > 0)
+	{
+		AddMatchFileRequest(Requests, FString::Printf(TEXT("/damage_feed_utpugs/%s/"), *MatchId), BuildDamageFeedJson(DamageLog));
+	}
+
+	// The chain appends the flag carries just before it posts the timeline; do the
+	// same on a copy so the caller's timeline is left for the chain to extend.
+	TArray<FTimelineEvent> Events = Timeline;
+	AppendFlagCarryEvents(Events, Players);
+	if (Events.Num() > 0)
+	{
+		AddMatchFileRequest(Requests, FString::Printf(TEXT("/timeline_entry/%s/"), *MatchId), BuildTimeline(MatchId, Events));
+	}
+
+	AddMatchFileRequest(Requests, TEXT("/json_entry/"), UpdateMatch);
+
+	TSharedRef<FJsonObject> File = MakeShareable(new FJsonObject());
+	File->SetStringField(TEXT("format"), TEXT("statsql-match"));
+	File->SetNumberField(TEXT("version"), 1);
+	File->SetStringField(TEXT("match_id"), MatchId);
+	File->SetStringField(TEXT("ended_utc"), EndedUtc);
+	File->SetStringField(TEXT("gamemode"), GameMode);
+	File->SetStringField(TEXT("gamemap"), MapName);
+	File->SetStringField(TEXT("servername"), ServerName);
+	File->SetNumberField(TEXT("player_count"), Players.Num());
+	File->SetArrayField(TEXT("requests"), Requests);
+	return File;
+}
+
+FString SerializeCondensed(const TSharedRef<FJsonObject>& JsonObj)
+{
+	FString Output;
+	TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
+		TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Output);
+	FJsonSerializer::Serialize(JsonObj, Writer);
+	return Output;
 }
 
 } // namespace StatSQLJson
+
+namespace StatSQLDb
+{
+
+// Rows per INSERT. A match has one row per player in each table, so this is
+// normally one statement per table.
+static const int32 RowsPerInsert = 50;
+
+FString TextLiteral(const FString& Text)
+{
+	if (Text.IsEmpty())
+	{
+		return TEXT("''");
+	}
+
+	const FTCHARToUTF8 Utf8(*Text);
+	const TCHAR* Digits = TEXT("0123456789abcdef");
+	FString Out;
+	Out.Reserve(Utf8.Length() * 2 + 18);
+	Out += TEXT("CAST(X'");
+	for (int32 Index = 0; Index < Utf8.Length(); ++Index)
+	{
+		const uint8 Byte = (uint8)Utf8.Get()[Index];
+		Out.AppendChar(Digits[Byte >> 4]);
+		Out.AppendChar(Digits[Byte & 15]);
+	}
+	Out += TEXT("' AS TEXT)");
+	return Out;
+}
+
+// A bit test, because the build uses fast floating point and may drop a NaN self-comparison
+static bool IsFiniteNumber(double Number)
+{
+	uint64 Bits = 0;
+	FMemory::Memcpy(&Bits, &Number, sizeof(Bits));
+	return (Bits & 0x7FF0000000000000ull) != 0x7FF0000000000000ull;
+}
+
+FString ValueLiteral(const TSharedPtr<FJsonValue>& Value)
+{
+	if (!Value.IsValid())
+	{
+		return TEXT("NULL");
+	}
+
+	switch (Value->Type)
+	{
+	case EJson::String:
+		return TextLiteral(Value->AsString());
+
+	case EJson::Number:
+	{
+		// Same text as the JSON writer gives a number; NaN and infinity are not SQL
+		const double Number = Value->AsNumber();
+		return IsFiniteNumber(Number) ? FString::Printf(TEXT("%.17g"), Number) : FString(TEXT("NULL"));
+	}
+
+	case EJson::Boolean:
+		return FString(Value->AsBool() ? TEXT("1") : TEXT("0"));
+
+	case EJson::Array:
+	{
+		FString Text;
+		TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
+			TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Text);
+		FJsonSerializer::Serialize(Value->AsArray(), Writer);
+		return TextLiteral(Text);
+	}
+
+	case EJson::Object:
+	{
+		const TSharedPtr<FJsonObject> Object = Value->AsObject();
+		return Object.IsValid() ? TextLiteral(StatSQLJson::SerializeCondensed(Object.ToSharedRef())) : FString(TEXT("NULL"));
+	}
+
+	default:
+		return TEXT("NULL");
+	}
+}
+
+FString ColumnName(const FString& Key)
+{
+	FString Out;
+	for (int32 Index = 0; Index < Key.Len(); ++Index)
+	{
+		const TCHAR Char = Key[Index];
+		const bool bSafe = (Char >= TEXT('a') && Char <= TEXT('z')) || (Char >= TEXT('A') && Char <= TEXT('Z'))
+			|| (Char >= TEXT('0') && Char <= TEXT('9')) || Char == TEXT('_');
+		Out.AppendChar(bSafe ? Char : TEXT('_'));
+	}
+	if (Out.IsEmpty() || (Out[0] >= TEXT('0') && Out[0] <= TEXT('9')))
+	{
+		Out = TEXT("c_") + Out;
+	}
+	return Out;
+}
+
+// Put a value into a row, adding the column to the table if it is new. An empty
+// slot means "not set", which InsertSql writes as NULL.
+static void SetColumn(FStatSQLDbTable& Table, TArray<FString>& Row, const FString& Column, const FString& Literal)
+{
+	FString Name = Column;
+	for (int32 Suffix = 2; ; ++Suffix)
+	{
+		// SQLite compares column names without regard to case, and so does FString
+		int32 Index = Table.Columns.IndexOfByKey(Name);
+		if (Index == INDEX_NONE)
+		{
+			Index = Table.Columns.Add(Name);
+		}
+		if (Row.Num() <= Index)
+		{
+			Row.SetNum(Index + 1);
+		}
+		if (Row[Index].IsEmpty())
+		{
+			Row[Index] = Literal;
+			return;
+		}
+		// Two fields of one body whose names differ only by case: keep both
+		Name = FString::Printf(TEXT("%s_%d"), *Column, Suffix);
+	}
+}
+
+// One column per field of a request body. "request" only names the request kind
+// and "matchid" is replaced by the table's own match_id column.
+static void AddBodyColumns(FStatSQLDbTable& Table, TArray<FString>& Row, const TSharedRef<FJsonObject>& Body)
+{
+	for (const auto& Pair : Body->Values)
+	{
+		if (Pair.Key.Equals(TEXT("request"), ESearchCase::CaseSensitive) || Pair.Key.Equals(TEXT("matchid"), ESearchCase::CaseSensitive))
+		{
+			continue;
+		}
+		SetColumn(Table, Row, ColumnName(Pair.Key), ValueLiteral(Pair.Value));
+	}
+}
+
+void BuildMatchTables(const FString& MatchId, const FString& EndedUtc,
+	const FString& GameMode, const FString& MapName, const FString& ServerName,
+	const TMap<FString, FPlayerMatchData>& Players, const TSharedRef<FJsonObject>& UpdateMatch,
+	TArray<FStatSQLDbTable>& OutTables)
+{
+	// KEEP IN STEP with the HTTP chain in MutStatSQL.cpp: the same builders, so a
+	// column always holds what the request field of that name holds.
+	const FString MatchIdLiteral = TextLiteral(MatchId);
+
+	// One row: what insert_match and update_match say about the match
+	{
+		FStatSQLDbTable Table;
+		Table.Name = TEXT("StatSQL_Match");
+		TArray<FString>& Row = Table.Rows[Table.Rows.AddDefaulted()];
+		SetColumn(Table, Row, TEXT("match_id"), MatchIdLiteral);
+		SetColumn(Table, Row, TEXT("ended_utc"), TextLiteral(EndedUtc));
+		AddBodyColumns(Table, Row, StatSQLJson::BuildInsertMatch(GameMode, MapName, ServerName));
+		SetColumn(Table, Row, TEXT("player_count"), FString::FromInt(Players.Num()));
+		AddBodyColumns(Table, Row, UpdateMatch);
+		OutTables.Add(MoveTemp(Table));
+	}
+
+	// One row per player: the name the player had in this match
+	{
+		FStatSQLDbTable Table;
+		Table.Name = TEXT("StatSQL_Player");
+		for (const auto& Pair : Players)
+		{
+			TArray<FString>& Row = Table.Rows[Table.Rows.AddDefaulted()];
+			SetColumn(Table, Row, TEXT("match_id"), MatchIdLiteral);
+			AddBodyColumns(Table, Row, StatSQLJson::BuildInsertPlayer(Pair.Value.StatsID, Pair.Value.PlayerName));
+		}
+		OutTables.Add(MoveTemp(Table));
+	}
+
+	// One row per player in each stat table
+	struct FPerPlayerTable
+	{
+		const TCHAR* Name;
+		TSharedRef<FJsonObject> (*Build)(const FString&, const FPlayerMatchData&);
+		bool bFlagModesOnly;
+	};
+	const FPerPlayerTable PerPlayerTables[] = {
+		{ TEXT("StatSQL_MatchStats"), &StatSQLJson::BuildInsertMatchStats, false },
+		{ TEXT("StatSQL_ItemStats"), &StatSQLJson::BuildInsertItem, false },
+		{ TEXT("StatSQL_WeaponStats"), &StatSQLJson::BuildInsertWeapon, false },
+		{ TEXT("StatSQL_AccuracyStats"), &StatSQLJson::BuildInsertAccuracy, false },
+		{ TEXT("StatSQL_MovementStats"), &StatSQLJson::BuildInsertMovement, false },
+		{ TEXT("StatSQL_FlagStats"), &StatSQLJson::BuildInsertFlagStats, true },
+	};
+	const bool bFlagMode = StatSQLJson::IsFlagGameMode(GameMode);
+	for (const FPerPlayerTable& Source : PerPlayerTables)
+	{
+		if (Source.bFlagModesOnly && !bFlagMode)
+		{
+			continue;
+		}
+		FStatSQLDbTable Table;
+		Table.Name = Source.Name;
+		for (const auto& Pair : Players)
+		{
+			TArray<FString>& Row = Table.Rows[Table.Rows.AddDefaulted()];
+			SetColumn(Table, Row, TEXT("match_id"), MatchIdLiteral);
+			AddBodyColumns(Table, Row, Source.Build(MatchId, Pair.Value));
+		}
+		OutTables.Add(MoveTemp(Table));
+	}
+}
+
+FString CreateTableSql(const FStatSQLDbTable& Table)
+{
+	// No column types: SQLite stores each value with its own type
+	FString Sql = FString::Printf(TEXT("CREATE TABLE IF NOT EXISTS \"%s\" ("), *Table.Name);
+	for (int32 Index = 0; Index < Table.Columns.Num(); ++Index)
+	{
+		if (Index > 0)
+		{
+			Sql += TEXT(", ");
+		}
+		Sql += FString::Printf(TEXT("\"%s\""), *Table.Columns[Index]);
+	}
+	Sql += TEXT(")");
+	return Sql;
+}
+
+FString AddColumnSql(const FString& TableName, const FString& Column)
+{
+	return FString::Printf(TEXT("ALTER TABLE \"%s\" ADD COLUMN \"%s\""), *TableName, *Column);
+}
+
+FString InsertSql(const FStatSQLDbTable& Table, int32 FirstRow, int32 RowCount)
+{
+	FString Sql = FString::Printf(TEXT("INSERT INTO \"%s\" ("), *Table.Name);
+	for (int32 Index = 0; Index < Table.Columns.Num(); ++Index)
+	{
+		if (Index > 0)
+		{
+			Sql += TEXT(", ");
+		}
+		Sql += FString::Printf(TEXT("\"%s\""), *Table.Columns[Index]);
+	}
+	Sql += TEXT(") VALUES ");
+
+	const int32 EndRow = FMath::Min(FirstRow + RowCount, Table.Rows.Num());
+	for (int32 RowIndex = FirstRow; RowIndex < EndRow; ++RowIndex)
+	{
+		const TArray<FString>& Row = Table.Rows[RowIndex];
+		Sql += (RowIndex > FirstRow) ? TEXT(", (") : TEXT("(");
+		for (int32 Index = 0; Index < Table.Columns.Num(); ++Index)
+		{
+			if (Index > 0)
+			{
+				Sql += TEXT(", ");
+			}
+			// A row built before a later row added a column is short; that slot is NULL
+			if (Row.IsValidIndex(Index) && !Row[Index].IsEmpty())
+			{
+				Sql += Row[Index];
+			}
+			else
+			{
+				Sql += TEXT("NULL");
+			}
+		}
+		Sql += TEXT(")");
+	}
+	return Sql;
+}
+
+bool WriteTables(const TArray<FStatSQLDbTable>& Tables, const FExec& Exec,
+	TMap<FString, TArray<FString>>& KnownColumns, FString& OutError)
+{
+	// The game opens its database with no busy timeout, and hub instances are separate
+	// processes sharing the one file. The pragma answers with a row of no interest.
+	Exec(TEXT("PRAGMA busy_timeout=5000"), nullptr);
+
+	if (!Exec(TEXT("BEGIN IMMEDIATE"), nullptr))
+	{
+		OutError = TEXT("could not start a transaction (this build has no game database, or it is locked)");
+		return false;
+	}
+
+	TMap<FString, TArray<FString>> NewlyKnown;
+	bool bOk = true;
+	for (const FStatSQLDbTable& Table : Tables)
+	{
+		if (Table.Rows.Num() == 0)
+		{
+			continue;
+		}
+
+		// Create the table and add any column it lacks. Every statement costs the
+		// server memory it never gets back, so this is skipped while the process
+		// already knows that the table has every column this match needs.
+		const TArray<FString>* Known = KnownColumns.Find(Table.Name);
+		bool bPrepared = (Known != nullptr);
+		for (int32 Index = 0; Index < Table.Columns.Num() && bPrepared; ++Index)
+		{
+			bPrepared = Known->Contains(Table.Columns[Index]);
+		}
+		if (!bPrepared)
+		{
+			TArray<TArray<FString>> Info;
+			bOk = Exec(CreateTableSql(Table), nullptr)
+				&& Exec(FString::Printf(TEXT("PRAGMA table_info(\"%s\")"), *Table.Name), &Info);
+
+			// table_info answers one row per column: its number, then its name
+			TArray<FString> Existing;
+			for (const TArray<FString>& InfoRow : Info)
+			{
+				if (InfoRow.Num() > 1)
+				{
+					Existing.Add(InfoRow[1]);
+				}
+			}
+			for (int32 Index = 0; Index < Table.Columns.Num() && bOk; ++Index)
+			{
+				if (!Existing.Contains(Table.Columns[Index]))
+				{
+					bOk = Exec(AddColumnSql(Table.Name, Table.Columns[Index]), nullptr);
+					Existing.Add(Table.Columns[Index]);
+				}
+			}
+			if (!bOk)
+			{
+				OutError = FString::Printf(TEXT("could not create or widen table %s"), *Table.Name);
+				break;
+			}
+			NewlyKnown.Add(Table.Name, Existing);
+		}
+
+		for (int32 FirstRow = 0; FirstRow < Table.Rows.Num() && bOk; FirstRow += RowsPerInsert)
+		{
+			bOk = Exec(InsertSql(Table, FirstRow, RowsPerInsert), nullptr);
+		}
+		if (!bOk)
+		{
+			OutError = FString::Printf(TEXT("could not insert into %s"), *Table.Name);
+			break;
+		}
+	}
+
+	if (bOk && !Exec(TEXT("COMMIT"), nullptr))
+	{
+		bOk = false;
+		OutError = TEXT("could not commit");
+	}
+	if (!bOk)
+	{
+		// Table changes are part of the transaction, so nothing new is remembered
+		Exec(TEXT("ROLLBACK"), nullptr);
+		return false;
+	}
+
+	for (const auto& Pair : NewlyKnown)
+	{
+		KnownColumns.Add(Pair.Key, Pair.Value);
+	}
+	return true;
+}
+
+} // namespace StatSQLDb

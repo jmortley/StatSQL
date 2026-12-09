@@ -19,6 +19,7 @@
 #include "UTGameVolume.h"
 #include "UTCharacter.h"
 #include "UTRecastNavMesh.h"
+#include "UTGameInstance.h"            // FDatabaseRow + ExecDatabaseCommand (Saved/Mods.db)
 
 // Wipeout accumulates per-player healing on its GameMode (NetcodePlus's
 // AUWipeoutGame::HealingDoneThisMatch) rather than on the PlayerState, so there is
@@ -80,6 +81,8 @@ AMutStatSQL::AMutStatSQL(const FObjectInitializer& ObjectInitializer)
 
 	ApiBaseUrl = TEXT("https://ut4stats.com");
 	bEnabled = true;
+	bSaveMatchJson = false;
+	bSaveMatchDb = false;
 	bDebug = false;
 	bAllowNameChange = true;
 	NameChangeCooldown = 60.f;  // 1 minute between name changes
@@ -127,6 +130,26 @@ void AMutStatSQL::Init_Implementation(const FString& Options)
 		bEnabled = EnabledVal.ToBool();
 	}
 
+	FString SaveJsonVal = ParseOption(Options, TEXT("StatSQLSaveMatchJson"));
+	if (!SaveJsonVal.IsEmpty())
+	{
+		bSaveMatchJson = SaveJsonVal.ToBool();
+	}
+
+	FString SaveDbVal = ParseOption(Options, TEXT("StatSQLSaveMatchDb"));
+	if (!SaveDbVal.IsEmpty())
+	{
+		bSaveMatchDb = SaveDbVal.ToBool();
+	}
+
+	// Endpoints are appended as "/json_entry/" and so on, so drop a trailing slash
+	// whichever source the base URL came from (default, Mod.ini Url= or ?StatSQLUrl=).
+	ApiBaseUrl = StatSQLConfig::NormalizeBaseUrl(ApiBaseUrl);
+	if (bEnabled && !ApiBaseUrl.IsEmpty() && !ApiBaseUrl.StartsWith(TEXT("http://")) && !ApiBaseUrl.StartsWith(TEXT("https://")))
+	{
+		UE_LOG(LogStatSQL, Warning, TEXT("URL '%s' does not start with http:// or https:// - submissions will probably fail"), *ApiBaseUrl);
+	}
+
 	// PugId from the launch URL (?PugId=N) — set by the Discord PUG bot.
 	// Forwarded later in BuildGameOptions so the stats site can correlate
 	// this match to its PUG. Absent for non-bot servers (stays -1).
@@ -136,10 +159,12 @@ void AMutStatSQL::Init_Implementation(const FString& Options)
 		CachedPugId = FCString::Atoi(*PugIdVal);
 	}
 
-	UE_LOG(LogStatSQL, Log, TEXT("Init - URL: %s, Enabled: %s, Key: %s, AllowNameChange: %s, PugId: %d"),
+	UE_LOG(LogStatSQL, Log, TEXT("Init - URL: %s, Enabled: %s, Key: %s, AllowNameChange: %s, PugId: %d, SaveMatchJson: %s, SaveMatchDb: %s"),
 		*ApiBaseUrl, bEnabled ? TEXT("true") : TEXT("false"),
 		ApiAuthKey.IsEmpty() ? TEXT("NOT SET") : TEXT("SET"),
-		bAllowNameChange ? TEXT("true") : TEXT("false"), CachedPugId);
+		bAllowNameChange ? TEXT("true") : TEXT("false"), CachedPugId,
+		bSaveMatchJson ? TEXT("true") : TEXT("false"),
+		bSaveMatchDb ? TEXT("true") : TEXT("false"));
 }
 
 void AMutStatSQL::LoadModIni()
@@ -170,6 +195,18 @@ void AMutStatSQL::LoadModIni()
 		ApiAuthKey = KeyVal->GetValue();
 	}
 
+	// Url (base URL of the stats backend). Read from the raw file text, not from
+	// FConfigFile: its line reader takes an unquoted "//" for a comment, so
+	// Url=https://host would arrive here as "https:". See StatSQLConfig::ReadIniUrl.
+	FString RawModIni;
+	FString UrlVal;
+	if (FFileHelper::LoadFileToString(RawModIni, *ModIniPath)
+		&& StatSQLConfig::ReadIniUrl(RawModIni, TEXT("UTPUGS_STATS"), TEXT("Url"), UrlVal)
+		&& !UrlVal.IsEmpty())
+	{
+		ApiBaseUrl = UrlVal;
+	}
+
 	// ServerName override
 	const FConfigValue* ServerVal = Section->Find(FName(TEXT("ServerName")));
 	if (ServerVal && !ServerVal->GetValue().IsEmpty())
@@ -182,6 +219,20 @@ void AMutStatSQL::LoadModIni()
 	if (SendVal)
 	{
 		bEnabled = SendVal->GetValue().ToBool();
+	}
+
+	// SaveMatchJson (write each finished match to Saved/StatSQL/Matches/)
+	const FConfigValue* SaveJsonVal = Section->Find(FName(TEXT("SaveMatchJson")));
+	if (SaveJsonVal)
+	{
+		bSaveMatchJson = SaveJsonVal->GetValue().ToBool();
+	}
+
+	// SaveMatchDb (write each finished match's stat rows to Saved/Mods.db)
+	const FConfigValue* SaveDbVal = Section->Find(FName(TEXT("SaveMatchDb")));
+	if (SaveDbVal)
+	{
+		bSaveMatchDb = SaveDbVal->GetValue().ToBool();
 	}
 
 	// Debug
@@ -198,9 +249,12 @@ void AMutStatSQL::LoadModIni()
 		bAllowNameChange = NameChangeVal->GetValue().ToBool();
 	}
 
-	UE_LOG(LogStatSQL, Log, TEXT("Mod.ini loaded - ServerName: %s, SendStats: %s, Debug: %s"),
+	UE_LOG(LogStatSQL, Log, TEXT("Mod.ini loaded - ServerName: %s, SendStats: %s, Debug: %s, Url: %s, SaveMatchJson: %s, SaveMatchDb: %s"),
 		*CachedServerName, bEnabled ? TEXT("true") : TEXT("false"),
-		bDebug ? TEXT("true") : TEXT("false"));
+		bDebug ? TEXT("true") : TEXT("false"),
+		UrlVal.IsEmpty() ? TEXT("(not set)") : *UrlVal,
+		bSaveMatchJson ? TEXT("true") : TEXT("false"),
+		bSaveMatchDb ? TEXT("true") : TEXT("false"));
 }
 
 void AMutStatSQL::BeginPlay()
@@ -459,7 +513,7 @@ void AMutStatSQL::PostPlayerInit_Implementation(AController* C)
 {
 	Super::PostPlayerInit_Implementation(C);
 
-	if (!bEnabled) return;
+	if (!IsCollecting()) return;
 
 	AUTPlayerState* PS = GetUTPS(C);
 	if (PS && !PS->bIsABot && !PS->bOnlySpectator)
@@ -484,7 +538,7 @@ void AMutStatSQL::PostPlayerInit_Implementation(AController* C)
 
 void AMutStatSQL::NotifyLogout_Implementation(AController* C)
 {
-	if (bEnabled && bMatchInProgress)
+	if (IsCollecting() && bMatchInProgress)
 	{
 		AUTPlayerState* PS = GetUTPS(C);
 		if (PS && !PS->bIsABot)
@@ -537,7 +591,7 @@ void AMutStatSQL::ScoreKill_Implementation(AController* Killer, AController* Oth
 {
 	Super::ScoreKill_Implementation(Killer, Other, DamageType);
 
-	if (!bEnabled || !bMatchInProgress) return;
+	if (!IsCollecting() || !bMatchInProgress) return;
 
 	AUTPlayerState* KillerPS = GetUTPS(Killer);
 	AUTPlayerState* VictimPS = GetUTPS(Other);
@@ -603,7 +657,7 @@ void AMutStatSQL::ScoreDamage_Implementation(int32 DamageAmount, AUTPlayerState*
 {
 	Super::ScoreDamage_Implementation(DamageAmount, Victim, Attacker);
 
-	if (!bEnabled || !bMatchInProgress) return;
+	if (!IsCollecting() || !bMatchInProgress) return;
 
 	if (Attacker && Attacker != Victim)
 	{
@@ -621,7 +675,7 @@ bool AMutStatSQL::ModifyDamage_Implementation(int32& Damage, FVector& Momentum, 
 {
 	bool bResult = Super::ModifyDamage_Implementation(Damage, Momentum, Injured, InstigatedBy, HitInfo, DamageCauser, DamageType);
 
-	if (!bEnabled || !bMatchInProgress || Damage <= 0) return bResult;
+	if (!IsCollecting() || !bMatchInProgress || Damage <= 0) return bResult;
 
 	AUTPlayerState* AttackerPS = GetUTPS(InstigatedBy);
 	AUTCharacter* InjuredChar = Cast<AUTCharacter>(Injured);
@@ -695,7 +749,7 @@ void AMutStatSQL::ScoreObject_Implementation(AUTCarriedObject* GameObject, AUTCh
 {
 	Super::ScoreObject_Implementation(GameObject, HolderPawn, Holder, Reason);
 
-	if (!bEnabled || !bMatchInProgress || !Holder) return;
+	if (!IsCollecting() || !bMatchInProgress || !Holder) return;
 
 	FString HolderID = GetStatsID(Holder);
 	if (HolderID.IsEmpty()) return;
@@ -815,7 +869,7 @@ void AMutStatSQL::NotifyMatchStateChange_Implementation(FName NewState)
 {
 	Super::NotifyMatchStateChange_Implementation(NewState);
 
-	if (!bEnabled) return;
+	if (!IsCollecting()) return;
 
 	if (NewState == MatchState::InProgress)
 	{
@@ -868,7 +922,29 @@ void AMutStatSQL::NotifyMatchStateChange_Implementation(FName NewState)
 			// with FName chunk-index OOB. See SnapshotMatchEndState() for details.
 			SnapshotMatchEndState();
 
-			SubmitMatchData();
+			// The local outputs come first and are written synchronously: they must
+			// exist even when the HTTP chain below never completes. Both use one id,
+			// so a match file and its database rows can be matched up.
+			if (bSaveMatchJson || bSaveMatchDb)
+			{
+				const FDateTime EndedUtc = FDateTime::UtcNow();
+				const FString LocalMatchId = MakeUniqueLocalMatchId(EndedUtc);
+				if (bSaveMatchJson)
+				{
+					SaveMatchJson(LocalMatchId, EndedUtc);
+				}
+				if (bSaveMatchDb)
+				{
+					SaveMatchDb(LocalMatchId, EndedUtc);
+				}
+			}
+
+			// bEnabled is always true here unless a local output alone kept
+			// collection running (SendStats off, SaveMatchJson or SaveMatchDb on).
+			if (bEnabled)
+			{
+				SubmitMatchData();
+			}
 		}
 	}
 	else if (NewState == MatchState::MatchIsInOvertime)
@@ -1571,7 +1647,7 @@ void AMutStatSQL::PostInsertMovement()
 void AMutStatSQL::PostInsertFlagStats()
 {
 	// Only submit flag stats for CTF/FlagRun game modes
-	bool bIsCTF = CachedGameMode.Contains(TEXT("CTF")) || CachedGameMode.Contains(TEXT("FlagRun"));
+	bool bIsCTF = StatSQLJson::IsFlagGameMode(CachedGameMode);
 	if (!bIsCTF)
 	{
 		// Skip flag stats, go to kill feed
@@ -1608,15 +1684,7 @@ void AMutStatSQL::PostInsertFlagStats()
 void AMutStatSQL::PostKillFeed()
 {
 	// Build kill feed from timeline events
-	bool bHasKills = false;
-	for (const FTimelineEvent& Event : Timeline)
-	{
-		if (Event.EventType == TEXT("kill") || Event.EventType == TEXT("suicide"))
-		{
-			bHasKills = true;
-			break;
-		}
-	}
+	bool bHasKills = StatSQLJson::HasKillEvents(Timeline);
 
 	if (!bHasKills)
 	{
@@ -1664,29 +1732,7 @@ void AMutStatSQL::PostTimeline()
 {
 	// Inject flag carry routes into the timeline as flag_carry events
 	// so the JS heatmap can render them alongside kills
-	for (const auto& Pair : PlayerData)
-	{
-		const FPlayerMatchData& Data = Pair.Value;
-		for (const FFlagCarryInstance& Carry : Data.FlagStats.CarryInstances)
-		{
-			if (Carry.Route.Num() < 2) continue;
-
-			FTimelineEvent CarryEvent;
-			CarryEvent.EventType = TEXT("flag_carry");
-			CarryEvent.MatchSeconds = Carry.GrabTime;
-			CarryEvent.Period = Carry.Period;
-			CarryEvent.ActorID = Carry.CarrierID;
-			CarryEvent.Detail = Carry.Result;
-
-			// Store route, team, and carrier name as extra fields
-			CarryEvent.CarrierName = Carry.CarrierName;
-			CarryEvent.Team = Carry.Team;
-			CarryEvent.Result = Carry.Result;
-			CarryEvent.Route = Carry.Route;
-
-			Timeline.Add(CarryEvent);
-		}
-	}
+	StatSQLJson::AppendFlagCarryEvents(Timeline, PlayerData);
 
 	if (Timeline.Num() == 0)
 	{
@@ -1713,16 +1759,38 @@ void AMutStatSQL::PostTimeline()
 
 void AMutStatSQL::PostUpdateMatch()
 {
-	// All inputs to BuildUpdateMatch are either StatSQL-owned (PlayerData via
+	// All inputs to BuildUpdateMatchJson are either StatSQL-owned (PlayerData via
 	// ComputeTeamTotals) or pre-cached at match-end (team scores, game options,
 	// replay ID, map bounds). No live-world reads here — survives world teardown
 	// between this call and the HTTP completion callback.
 
+	auto Json = BuildUpdateMatchJson(RemoteMatchId);
+
+	FString Body = StatSQLJson::Serialize(Json);
+
+	TWeakObjectPtr<AMutStatSQL> WeakThis(this);
+	SendPost(TEXT("/json_entry/"), Body, [WeakThis](bool bOK, const FString&)
+	{
+		AMutStatSQL* Self = WeakThis.Get();
+		if (!Self) return;
+		if (bOK)
+		{
+			UE_LOG(LogStatSQL, Log, TEXT("Match submission complete - MatchId: %s"), *Self->RemoteMatchId);
+		}
+		else
+		{
+			UE_LOG(LogStatSQL, Error, TEXT("update_match failed - MatchId: %s"), *Self->RemoteMatchId);
+		}
+	});
+}
+
+TSharedRef<FJsonObject> AMutStatSQL::BuildUpdateMatchJson(const FString& MatchId) const
+{
 	int32 RedKills, BlueKills, RedDeaths, BlueDeaths;
 	float RedDamage, BlueDamage;
 	ComputeTeamTotals(RedKills, BlueKills, RedDeaths, BlueDeaths, RedDamage, BlueDamage);
 
-	auto Json = StatSQLJson::BuildUpdateMatch(RemoteMatchId, RedKills, BlueKills,
+	auto Json = StatSQLJson::BuildUpdateMatch(MatchId, RedKills, BlueKills,
 		CachedRedScore, CachedBlueScore, RedDeaths, BlueDeaths, RedDamage, BlueDamage,
 		CachedGameOptions, CachedReplayId);
 	StatSQLJson::AddTeamScores(Json, CachedTeamScores, PlayerData);
@@ -1741,22 +1809,118 @@ void AMutStatSQL::PostUpdateMatch()
 		Json->SetObjectField(TEXT("map_bounds"), BoundsObj);
 	}
 
-	FString Body = StatSQLJson::Serialize(Json);
+	return Json;
+}
 
-	TWeakObjectPtr<AMutStatSQL> WeakThis(this);
-	SendPost(TEXT("/json_entry/"), Body, [WeakThis](bool bOK, const FString&)
+FString AMutStatSQL::MakeUniqueLocalMatchId(const FDateTime& EndedUtc) const
+{
+	// Hub instances share one Saved folder, so the id carries a random part. Draw
+	// again in the near-impossible case that the name is already taken.
+	const FString MatchDir = FPaths::GameSavedDir() / TEXT("StatSQL") / TEXT("Matches");
+	FString MatchId;
+	for (int32 Attempt = 0; Attempt < 4; ++Attempt)
 	{
-		AMutStatSQL* Self = WeakThis.Get();
-		if (!Self) return;
-		if (bOK)
+		MatchId = StatSQLJson::MakeLocalMatchId(EndedUtc, CachedMapName, FGuid::NewGuid());
+		if (IFileManager::Get().FileSize(*(MatchDir / (MatchId + TEXT(".json")))) < 0)
 		{
-			UE_LOG(LogStatSQL, Log, TEXT("Match submission complete - MatchId: %s"), *Self->RemoteMatchId);
+			break;
 		}
-		else
+	}
+	return MatchId;
+}
+
+void AMutStatSQL::SaveMatchJson(const FString& MatchId, const FDateTime& EndedUtc)
+{
+	if (PlayerData.Num() == 0)
+	{
+		UE_LOG(LogStatSQL, Warning, TEXT("Match file skipped - no player data"));
+		return;
+	}
+
+	IFileManager& FileManager = IFileManager::Get();
+	const FString FinalPath = FPaths::GameSavedDir() / TEXT("StatSQL") / TEXT("Matches") / (MatchId + TEXT(".json"));
+
+	// Everything below reads StatSQL-owned data and the match-end snapshot only.
+	// The API key is never part of it: it only ever travels as an HTTP header.
+	const TSharedRef<FJsonObject> Document = StatSQLJson::BuildMatchFile(MatchId, EndedUtc.ToIso8601(),
+		CachedGameMode, CachedMapName, CachedServerName, PlayerData, Timeline, DamageLog,
+		BuildUpdateMatchJson(MatchId));
+	const FString Text = StatSQLJson::SerializeCondensed(Document);
+
+	// Write under a temporary name and rename, so anything polling the folder for
+	// *.json never reads a half-written file.
+	const FString TempPath = FinalPath + TEXT(".tmp");
+	const int64 ExpectedBytes = FTCHARToUTF8(*Text).Length();
+	if (!FFileHelper::SaveStringToFile(Text, *TempPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)
+		|| FileManager.FileSize(*TempPath) != ExpectedBytes)
+	{
+		// SaveStringToFile does not report a short write (full disk), hence the size check
+		UE_LOG(LogStatSQL, Error, TEXT("Match file NOT saved - could not write %s"), *TempPath);
+		FileManager.Delete(*TempPath, false, true, true);
+		return;
+	}
+
+	// No retries: the engine's default retry loop sleeps on the game thread
+	if (!FileManager.Move(*FinalPath, *TempPath, true, false, false, true))
+	{
+		UE_LOG(LogStatSQL, Error, TEXT("Match file NOT saved - could not rename %s to %s (the .tmp file is kept)"), *TempPath, *FinalPath);
+		return;
+	}
+
+	UE_LOG(LogStatSQL, Log, TEXT("Match file saved: %s (%d players, %d bytes)"),
+		*FPaths::ConvertRelativePathToFull(FinalPath), PlayerData.Num(), (int32)ExpectedBytes);
+}
+
+void AMutStatSQL::SaveMatchDb(const FString& MatchId, const FDateTime& EndedUtc)
+{
+	if (PlayerData.Num() == 0)
+	{
+		UE_LOG(LogStatSQL, Warning, TEXT("Match database write skipped - no player data"));
+		return;
+	}
+
+	UWorld* World = GetWorld();
+	UUTGameInstance* GameInstance = World ? Cast<UUTGameInstance>(World->GetGameInstance()) : nullptr;
+	if (GameInstance == nullptr)
+	{
+		UE_LOG(LogStatSQL, Error, TEXT("Match NOT saved to the game database - no UT game instance"));
+		return;
+	}
+
+	// StatSQL-owned data and the match-end snapshot only, like the match file. The
+	// API key is not part of any of it.
+	TArray<FStatSQLDbTable> Tables;
+	StatSQLDb::BuildMatchTables(MatchId, EndedUtc.ToIso8601(), CachedGameMode, CachedMapName, CachedServerName,
+		PlayerData, BuildUpdateMatchJson(MatchId), Tables);
+
+	// The game's own entry to Saved/Mods.db: one statement per call, results as text
+	const StatSQLDb::FExec Exec = [GameInstance](const FString& Sql, TArray<TArray<FString>>* OutRows) -> bool
+	{
+		TArray<FDatabaseRow> Rows;
+		const bool bStatementOk = GameInstance->ExecDatabaseCommand(Sql, Rows);
+		if (OutRows != nullptr)
 		{
-			UE_LOG(LogStatSQL, Error, TEXT("update_match failed - MatchId: %s"), *Self->RemoteMatchId);
+			for (const FDatabaseRow& Row : Rows)
+			{
+				OutRows->Add(Row.Text);
+			}
 		}
-	});
+		return bStatementOk;
+	};
+
+	// The columns this process has seen in each table. Static, so it outlives the
+	// mutator: a dedicated server keeps its database handle across map changes.
+	static TMap<FString, TArray<FString>> KnownColumns;
+
+	FString Error;
+	if (!StatSQLDb::WriteTables(Tables, Exec, KnownColumns, Error))
+	{
+		UE_LOG(LogStatSQL, Error, TEXT("Match NOT saved to the game database - %s"), *Error);
+		return;
+	}
+
+	UE_LOG(LogStatSQL, Log, TEXT("Match saved to the game database (Saved/Mods.db): %s (%d players, %d tables)"),
+		*MatchId, PlayerData.Num(), Tables.Num());
 }
 
 void AMutStatSQL::SnapshotMatchEndState()

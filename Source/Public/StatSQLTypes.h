@@ -4,7 +4,26 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Misc/DateTime.h"
+#include "Misc/Guid.h"
 #include "Dom/JsonObject.h"
+
+// Mod.ini helpers. Kept free of world/engine state so they can be unit tested.
+namespace StatSQLConfig
+{
+	// Read a URL-valued key straight from ini text. FConfigFile cannot be trusted
+	// with a URL: it reads lines with FParse::LineExtended(Exact=false), which
+	// treats an unquoted "//" as the start of a comment, so Url=https://host
+	// arrives as "https:". Accepts Url=https://host and Url="https://host"; in an
+	// unquoted value anything after the first blank is a trailing comment.
+	// Section and key match without case, the last matching line wins.
+	// Returns false when the key is absent; an empty value still returns true.
+	bool ReadIniUrl(const FString& IniText, const FString& Section, const FString& Key, FString& OutUrl);
+
+	// Endpoint paths are appended as "/json_entry/" and so on, so the base URL
+	// must not end in a slash.
+	FString NormalizeBaseUrl(const FString& Url);
+}
 
 namespace StatSQLSnapshot
 {
@@ -238,11 +257,105 @@ namespace StatSQLJson
 	TSharedRef<FJsonObject> BuildFlagRoutes(const FString& MatchId, const TMap<FString, FPlayerMatchData>& PlayerData);
 
 	// Build JSON for kill feed (POST /kill_feed_utpugs/<matchid>/)
+	TSharedRef<FJsonObject> BuildKillFeedJson(const TArray<FTimelineEvent>& Timeline);
 	FString BuildKillFeed(const TArray<FTimelineEvent>& Timeline);
 
 	// Build JSON for damage feed (POST /damage_feed_utpugs/<matchid>/)
+	TSharedRef<FJsonObject> BuildDamageFeedJson(const TArray<FDamageLogEntry>& DamageLog);
 	FString BuildDamageFeed(const TArray<FDamageLogEntry>& DamageLog);
 
 	// Serialize FJsonObject to string
 	FString Serialize(const TSharedRef<FJsonObject>& JsonObj);
+
+	// ---- Rules shared by the HTTP chain and the match file ----
+	// Both must skip and order requests the same way, so the conditions live here.
+
+	// insert_flag_stats is only submitted for CTF/FlagRun game modes.
+	bool IsFlagGameMode(const FString& GameMode);
+
+	// The kill feed is only submitted when the timeline holds a kill or a suicide.
+	bool HasKillEvents(const TArray<FTimelineEvent>& Timeline);
+
+	// Append one flag_carry event per carry that has a usable route (2+ points),
+	// so the timeline carries the routes the heatmap draws.
+	void AppendFlagCarryEvents(TArray<FTimelineEvent>& Timeline, const TMap<FString, FPlayerMatchData>& Players);
+
+	// ---- Match file (Saved/StatSQL/Matches/<match_id>.json) ----
+
+	// "<yyyymmdd-HHMMSS>_<map>_<8 hex>": unique per match, safe as a file name and
+	// inside a URL path. Used as the file name and as the matchid in the file.
+	FString MakeLocalMatchId(const FDateTime& EndedUtc, const FString& MapName, const FGuid& Guid);
+
+	// One document holding every request of the submission chain, in order, as
+	// {"path": ..., "body": ...}. It mirrors PostInsertMatch..PostUpdateMatch: same
+	// builders, same order, same skip rules. MatchId stands in for the id a backend
+	// would have returned for insert_match. Timeline is the raw timeline (flag
+	// carries are appended to a copy here); UpdateMatch is the finished
+	// update_match body. Headers are not recorded, so the API key cannot leak.
+	TSharedRef<FJsonObject> BuildMatchFile(const FString& MatchId, const FString& EndedUtc,
+		const FString& GameMode, const FString& MapName, const FString& ServerName,
+		const TMap<FString, FPlayerMatchData>& Players, const TArray<FTimelineEvent>& Timeline,
+		const TArray<FDamageLogEntry>& DamageLog, const TSharedRef<FJsonObject>& UpdateMatch);
+
+	// Serialize without whitespace (the match file; HTTP bodies keep Serialize)
+	FString SerializeCondensed(const TSharedRef<FJsonObject>& JsonObj);
+}
+
+// ---- Game database (Saved/Mods.db, through UUTGameInstance::ExecDatabaseCommand) ----
+
+// One table's rows for one finished match. Every value is a complete SQL literal;
+// a row may be shorter than Columns, and an empty value means NULL.
+struct FStatSQLDbTable
+{
+	FString Name;
+	TArray<FString> Columns;
+	TArray<TArray<FString>> Rows;
+};
+
+namespace StatSQLDb
+{
+	// Runs one SQL statement. When OutRows is given, every result row is added to it
+	// as its column texts. Returns false if the statement failed.
+	typedef TFunction<bool(const FString& Sql, TArray<TArray<FString>>* OutRows)> FExec;
+
+	// A string as a SQL expression that is plain ASCII whatever the string holds:
+	// CAST(X'<its UTF-8 bytes in hex>' AS TEXT). The game passes SQL through an ANSI
+	// conversion and has no parameter binding. Written this way a player name is
+	// stored intact and cannot end the literal early.
+	FString TextLiteral(const FString& Text);
+
+	// A JSON value as a SQL literal: numbers as the JSON writer prints them, true and
+	// false as 1 and 0, null as NULL, strings through TextLiteral, arrays and objects
+	// as their JSON text.
+	FString ValueLiteral(const TSharedPtr<FJsonValue>& Value);
+
+	// A JSON key as a column name: letters, digits and underscore are kept.
+	FString ColumnName(const FString& Key);
+
+	// The stat tables for one match, built from the request bodies the HTTP chain
+	// sends, so a column is named after the body field it holds:
+	// StatSQL_Match, StatSQL_Player, StatSQL_MatchStats, StatSQL_ItemStats,
+	// StatSQL_WeaponStats, StatSQL_AccuracyStats, StatSQL_MovementStats and, in flag
+	// modes, StatSQL_FlagStats. The kill feed, damage feed and timeline are left out
+	// on purpose: the game never frees a statement it has run, so only small,
+	// one-row-per-player data goes through it. UpdateMatch is the finished
+	// update_match body.
+	void BuildMatchTables(const FString& MatchId, const FString& EndedUtc,
+		const FString& GameMode, const FString& MapName, const FString& ServerName,
+		const TMap<FString, FPlayerMatchData>& Players, const TSharedRef<FJsonObject>& UpdateMatch,
+		TArray<FStatSQLDbTable>& OutTables);
+
+	FString CreateTableSql(const FStatSQLDbTable& Table);
+	FString AddColumnSql(const FString& TableName, const FString& Column);
+	// One INSERT for up to RowCount rows starting at FirstRow
+	FString InsertSql(const FStatSQLDbTable& Table, int32 FirstRow, int32 RowCount);
+
+	// Write the tables in one transaction: all of the match or none of it. A table is
+	// created on first use and gains any column it lacks, so a database written by an
+	// older build keeps working. KnownColumns remembers, per table, the columns this
+	// process has seen in the database, so the check is skipped while a match brings
+	// nothing new; it is only updated after a commit.
+	// On failure the transaction is rolled back and OutError says which step failed.
+	bool WriteTables(const TArray<FStatSQLDbTable>& Tables, const FExec& Exec,
+		TMap<FString, TArray<FString>>& KnownColumns, FString& OutError);
 }

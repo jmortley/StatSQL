@@ -65,8 +65,24 @@ protected:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "StatSQL")
 	FString ApiAuthKey;
 
+	/** Submit matches over HTTP (Mod.ini SendStats / ?StatSQLEnabled) */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "StatSQL")
 	bool bEnabled;
+
+	/** Write every finished match to Saved/StatSQL/Matches/<match_id>.json
+	 *  (Mod.ini SaveMatchJson / ?StatSQLSaveMatchJson). Independent of bEnabled:
+	 *  with bEnabled off this is a file-only setup that sends nothing. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "StatSQL")
+	bool bSaveMatchJson;
+
+	/** Write the per-player stats of every finished match to the game database,
+	 *  Saved/Mods.db (Mod.ini SaveMatchDb / ?StatSQLSaveMatchDb). Dedicated servers
+	 *  only: other builds have no game database. Independent of the other two outputs. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "StatSQL")
+	bool bSaveMatchDb;
+
+	/** Match data is collected when it has somewhere to go: HTTP, the match file or the game database. */
+	bool IsCollecting() const { return bEnabled || bSaveMatchJson || bSaveMatchDb; }
 
 	/** Debug logging */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "StatSQL")
@@ -284,6 +300,32 @@ protected:
 	/** Compute team totals for update_match */
 	void ComputeTeamTotals(int32& RedKills, int32& BlueKills, int32& RedDeaths, int32& BlueDeaths,
 		float& RedDamage, float& BlueDamage) const;
+
+	/** Build the complete update_match body (team totals, team scores, map bounds)
+	 *  from StatSQL-owned and match-end-cached state only. Shared by the HTTP chain
+	 *  and the match file so both carry the same body. */
+	TSharedRef<FJsonObject> BuildUpdateMatchJson(const FString& MatchId) const;
+
+	// ============================================================
+	// Local outputs: match file (bSaveMatchJson), game database (bSaveMatchDb)
+	// ============================================================
+
+	/** The id a locally saved match is known by: the match file's name and the
+	 *  match_id of its database rows, so the two can be matched up. Drawn again in
+	 *  the near-impossible case that a match file of that name already exists. */
+	FString MakeUniqueLocalMatchId(const FDateTime& EndedUtc) const;
+
+	/** Write the finished match to Saved/StatSQL/Matches/<MatchId>.json: the
+	 *  requests of the submission chain, in order, built from the match-end
+	 *  snapshot. Synchronous, and it never touches the HTTP chain, so the file
+	 *  exists whether or not a backend is reachable. Call after
+	 *  SnapshotMatchEndState(). */
+	void SaveMatchJson(const FString& MatchId, const FDateTime& EndedUtc);
+
+	/** Write the match row and the per-player stat rows to the game database
+	 *  (Saved/Mods.db) in one transaction. Synchronous; a handful of statements.
+	 *  Call after SnapshotMatchEndState(). */
+	void SaveMatchDb(const FString& MatchId, const FDateTime& EndedUtc);
 
 	// ============================================================
 	// Mutate commands (setname)
